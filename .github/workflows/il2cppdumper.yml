@@ -43,7 +43,27 @@ jobs:
           sed -i 's/"RequireAnyKey": *true/"RequireAnyKey": false/' "$CFG"
           DLL=$(find tool -name Il2CppDumper.dll | head -n1)
           mkdir -p output
-          dotnet "$DLL" input/UnityFramework input/global-metadata.dat output/
+          dotnet "$DLL" input/UnityFramework input/global-metadata.dat output/ || true
+          ls -lh output
+
+      - name: Extract strings from metadata
+        run: |
+          mkdir -p output
+          python3 - <<'PY'
+          import re
+          d = open("input/global-metadata.dat", "rb").read()
+          seen, out = set(), []
+          for m in re.finditer(rb"(?<=\x00)[\x20-\x7e]{3,}(?=\x00)", d):
+              t = m.group().decode()
+              if t not in seen:
+                  seen.add(t)
+                  out.append(t)
+          open("output/strings.txt", "w", encoding="utf-8").write("\n".join(out))
+          # เฉพาะชื่อที่ดูเหมือน class/method/field
+          names = [t for t in out if re.fullmatch(r"[A-Za-z_<][A-Za-z0-9_.<>`]{2,}", t)]
+          open("output/names.txt", "w", encoding="utf-8").write("\n".join(names))
+          print(len(out), "strings,", len(names), "names")
+          PY
           ls -lh output
 
       - name: Upload output
@@ -51,3 +71,4 @@ jobs:
         with:
           name: il2cpp-dump
           path: output/
+          if-no-files-found: error
