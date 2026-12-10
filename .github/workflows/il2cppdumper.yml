@@ -3,25 +3,23 @@ name: Il2CppDumper
 on:
   workflow_dispatch:
     inputs:
-      zip_url:
-        description: "URL ของ Lib.zip (เว้นว่าง = ใช้ Lib.zip ใน repo)"
+      release_tag:
+        description: "ชื่อ tag ของ Release ที่แนบ Lib.zip ไว้"
         required: false
-        default: ""
+        default: "v1"
 
 jobs:
   dump:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          lfs: true
-
       - name: Prepare input files
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p input
-          if [ -n "${{ inputs.zip_url }}" ]; then
-            curl -L "${{ inputs.zip_url }}" -o Lib.zip
-          fi
+          gh release download "${{ inputs.release_tag }}" \
+            --repo "${{ github.repository }}" \
+            --pattern "Lib.zip" --dir .
           unzip -o Lib.zip -d input -x "__MACOSX/*"
           ls -lh input
 
