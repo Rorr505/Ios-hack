@@ -26,9 +26,7 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: |
-            6.0.x
-            8.0.x
+          dotnet-version: 6.0.x
 
       - name: Download Il2CppDumper
         env:
@@ -36,14 +34,11 @@ jobs:
         run: |
           mkdir -p tool
           gh release download --repo Perfare/Il2CppDumper \
-            --pattern "*net8*" --dir tool \
-            || gh release download --repo Perfare/Il2CppDumper \
-            --pattern "*net6*" --dir tool
-          cd tool && unzip -o *.zip && ls -R .
+            --pattern "Il2CppDumper-net6-v*.zip" --dir tool
+          cd tool && unzip -o Il2CppDumper-net6-v*.zip && ls -R .
 
       - name: Run Il2CppDumper
         run: |
-          # ปิดการรอกดปุ่มตอนจบ (ไม่งั้นค้างบน CI)
           CFG=$(find tool -name config.json | head -n1)
           sed -i 's/"RequireAnyKey": *true/"RequireAnyKey": false/' "$CFG"
           DLL=$(find tool -name Il2CppDumper.dll | head -n1)
