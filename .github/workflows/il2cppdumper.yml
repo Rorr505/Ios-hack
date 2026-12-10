@@ -6,7 +6,7 @@ on:
       release_tag:
         description: "ชื่อ tag ของ Release ที่แนบ Lib.zip ไว้"
         required: false
-        default: "v1"
+        default: "V1"
 
 jobs:
   dump:
