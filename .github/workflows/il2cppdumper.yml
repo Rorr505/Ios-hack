@@ -1,0 +1,60 @@
+name: Il2CppDumper
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_url:
+        description: "URL ของ Lib.zip (เว้นว่าง = ใช้ Lib.zip ใน repo)"
+        required: false
+        default: ""
+
+jobs:
+  dump:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Prepare input files
+        run: |
+          mkdir -p input
+          if [ -n "${{ inputs.zip_url }}" ]; then
+            curl -L "${{ inputs.zip_url }}" -o Lib.zip
+          fi
+          unzip -o Lib.zip -d input -x "__MACOSX/*"
+          ls -lh input
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            6.0.x
+            8.0.x
+
+      - name: Download Il2CppDumper
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p tool
+          gh release download --repo Perfare/Il2CppDumper \
+            --pattern "*net8*" --dir tool \
+            || gh release download --repo Perfare/Il2CppDumper \
+            --pattern "*net6*" --dir tool
+          cd tool && unzip -o *.zip && ls -R .
+
+      - name: Run Il2CppDumper
+        run: |
+          # ปิดการรอกดปุ่มตอนจบ (ไม่งั้นค้างบน CI)
+          CFG=$(find tool -name config.json | head -n1)
+          sed -i 's/"RequireAnyKey": *true/"RequireAnyKey": false/' "$CFG"
+          DLL=$(find tool -name Il2CppDumper.dll | head -n1)
+          mkdir -p output
+          dotnet "$DLL" input/UnityFramework input/global-metadata.dat output/
+          ls -lh output
+
+      - name: Upload output
+        uses: actions/upload-artifact@v4
+        with:
+          name: il2cpp-dump
+          path: output/
