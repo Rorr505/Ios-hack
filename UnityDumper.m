@@ -323,17 +323,14 @@ static UIColor *UDHex(uint32_t h) {
     [b setGradient:cols];
     b.layer.cornerRadius = 16; b.layer.cornerCurve = kCACornerCurveContinuous;
     b.clipsToBounds = YES;
-    UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
-    cfg.title = t;
-    cfg.image = [UIImage systemImageNamed:icon];
-    cfg.imagePadding = 8;
-    cfg.baseForegroundColor = UIColor.whiteColor;
-    cfg.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *in) {
-        NSMutableDictionary *d = [in mutableCopy];
-        d[NSFontAttributeName] = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
-        return d;
-    };
-    b.configuration = cfg;
+    [b setTitle:t forState:UIControlStateNormal];
+    [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    [b setTitleColor:[UIColor colorWithWhite:1 alpha:0.5] forState:UIControlStateDisabled];
+    b.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+    [b setImage:[UIImage systemImageNamed:icon] forState:UIControlStateNormal];
+    b.tintColor = UIColor.whiteColor;
+    b.imageEdgeInsets = UIEdgeInsetsMake(0, -4, 0, 4);
+    b.titleEdgeInsets = UIEdgeInsetsMake(0, 4, 0, -4);
     [b addTarget:self action:a forControlEvents:UIControlEventTouchUpInside];
     return b;
 }
