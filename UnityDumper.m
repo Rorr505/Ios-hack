@@ -10,6 +10,9 @@
 #import <stdint.h>
 #import <stdio.h>
 #import <stdlib.h>
+#import <string.h>
+#import <signal.h>
+#import <setjmp.h>
 
 #pragma mark - IL2CPP API (resolved at runtime)
 
@@ -41,6 +44,8 @@ API(void *,       il2cpp_field_get_type, void *field);
 API(size_t,       il2cpp_field_get_offset, void *field);
 API(int,          il2cpp_field_get_flags, void *field);
 API(char *,       il2cpp_type_get_name, void *type);
+API(void,         il2cpp_free, void *ptr);
+API(void,         il2cpp_thread_detach, void *thread);
 
 static uintptr_t gBase = 0;
 
@@ -56,6 +61,8 @@ static BOOL UDResolve(void) {
     R(il2cpp_field_get_name); R(il2cpp_field_get_type); R(il2cpp_field_get_offset);
     R(il2cpp_field_get_flags); R(il2cpp_type_get_name);
 #undef R
+    il2cpp_free = (__typeof__(il2cpp_free))dlsym(RTLD_DEFAULT, "il2cpp_free");
+    il2cpp_thread_detach = (__typeof__(il2cpp_thread_detach))dlsym(RTLD_DEFAULT, "il2cpp_thread_detach");
     Dl_info info;
     if (dladdr((void *)il2cpp_domain_get, &info)) gBase = (uintptr_t)info.dli_fbase;
     return YES;
@@ -63,12 +70,42 @@ static BOOL UDResolve(void) {
 
 #pragma mark - Dumper
 
-static NSString *UDTypeName(void *type) {
-    if (!type) return @"?";
-    char *n = il2cpp_type_get_name(type);
-    NSString *s = n ? [NSString stringWithUTF8String:n] : @"?";
-    if (n) free(n);
-    return s;
+// ---- crash guard (skip classes that fault instead of killing the game) ----
+static __thread sigjmp_buf *gJmp = NULL;
+static struct sigaction gOld[32];
+
+static void UDHandler(int sig, siginfo_t *si, void *ctx) {
+    if (gJmp) siglongjmp(*gJmp, 1);
+    struct sigaction *o = &gOld[sig];
+    if ((o->sa_flags & SA_SIGINFO) && o->sa_sigaction) { o->sa_sigaction(sig, si, ctx); return; }
+    if (o->sa_handler && o->sa_handler != SIG_DFL && o->sa_handler != SIG_IGN) { o->sa_handler(sig); return; }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static const int kGuardSigs[] = { SIGSEGV, SIGBUS, SIGABRT };
+
+static void UDInstallGuard(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = UDHandler;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigemptyset(&sa.sa_mask);
+    for (size_t i = 0; i < sizeof(kGuardSigs) / sizeof(int); i++)
+        sigaction(kGuardSigs[i], &sa, &gOld[kGuardSigs[i]]);
+}
+
+static void UDRemoveGuard(void) {
+    for (size_t i = 0; i < sizeof(kGuardSigs) / sizeof(int); i++)
+        sigaction(kGuardSigs[i], &gOld[kGuardSigs[i]], NULL);
+}
+
+// ---- helpers (pure C so longjmp is safe) ----
+static void UDTypeC(void *type, char *out, size_t n) {
+    if (!type) { snprintf(out, n, "?"); return; }
+    char *s = il2cpp_type_get_name(type);
+    snprintf(out, n, "%s", s ? s : "?");
+    if (s && il2cpp_free) il2cpp_free(s);
 }
 
 static const char *UDAccess(uint32_t f) {
@@ -83,6 +120,94 @@ static const char *UDAccess(uint32_t f) {
     }
 }
 
+static void UDDumpClass(FILE *o, void *k, size_t *nf, size_t *nm) {
+    char t[512], pbuf[2048], rbuf[512];
+    const char *ns = il2cpp_class_get_namespace(k);
+    const char *name = il2cpp_class_get_name(k);
+    uint32_t cf = il2cpp_class_get_flags(k);
+    bool isEnum = il2cpp_class_is_enum(k);
+    bool isValue = il2cpp_class_is_valuetype(k);
+    bool isIface = (cf & 0x20) != 0;
+
+    fprintf(o, "// Namespace: %s\n", (ns && *ns) ? ns : "");
+    const char *vis = ((cf & 7) == 1 || (cf & 7) == 2) ? "public " : "internal ";
+    const char *kind = isEnum ? "enum " : isIface ? "interface " : isValue ? "struct " : "class ";
+    const char *mod = (!isEnum && !isValue && !isIface)
+        ? (((cf & 0x80) && (cf & 0x100)) ? "static " : (cf & 0x80) ? "abstract " : (cf & 0x100) ? "sealed " : "")
+        : "";
+    fprintf(o, "%s%s%s%s", vis, mod, kind, name ? name : "?");
+    void *parent = (!isEnum && !isValue) ? il2cpp_class_get_parent(k) : NULL;
+    if (parent) {
+        const char *pn = il2cpp_class_get_name(parent);
+        if (pn && strcmp(pn, "Object") != 0) fprintf(o, " : %s", pn);
+    }
+    fprintf(o, "\n{\n");
+
+    void *it = NULL, *f;
+    bool hdr = false;
+    while ((f = il2cpp_class_get_fields(k, &it))) {
+        if (!hdr) { fprintf(o, "\t// Fields\n"); hdr = true; }
+        int ff = il2cpp_field_get_flags(f);
+        UDTypeC(il2cpp_field_get_type(f), t, sizeof(t));
+        const char *fn = il2cpp_field_get_name(f);
+        fprintf(o, "\t%s%s%s %s; // 0x%zx\n", UDAccess((uint32_t)ff),
+                (ff & 0x10) ? "static " : "", t, fn ? fn : "?",
+                (size_t)il2cpp_field_get_offset(f));
+        (*nf)++;
+    }
+
+    it = NULL; hdr = false;
+    void *m;
+    while ((m = il2cpp_class_get_methods(k, &it))) {
+        if (!hdr) { fprintf(o, "\n\t// Methods\n"); hdr = true; }
+        uint32_t iflags = 0;
+        uint32_t mf = il2cpp_method_get_flags(m, &iflags);
+        void *ptr = *(void **)m;   // MethodInfo->methodPointer
+        if (ptr && (uintptr_t)ptr > gBase) fprintf(o, "\t// RVA: 0x%lx\n", (unsigned long)((uintptr_t)ptr - gBase));
+        else                               fprintf(o, "\t// RVA: -1\n");
+
+        size_t pl = 0;
+        pbuf[0] = 0;
+        uint32_t pc = il2cpp_method_get_param_count(m);
+        for (uint32_t p = 0; p < pc && pl < sizeof(pbuf) - 1; p++) {
+            UDTypeC(il2cpp_method_get_param(m, p), t, sizeof(t));
+            const char *pn = il2cpp_method_get_param_name(m, p);
+            int w = snprintf(pbuf + pl, sizeof(pbuf) - pl, "%s%s %s", p ? ", " : "", t, pn ? pn : "arg");
+            if (w < 0) break;
+            pl += (size_t)w;
+            if (pl >= sizeof(pbuf)) pl = sizeof(pbuf) - 1;
+        }
+        UDTypeC(il2cpp_method_get_return_type(m), rbuf, sizeof(rbuf));
+        const char *mn = il2cpp_method_get_name(m);
+        fprintf(o, "\t%s%s%s%s %s(%s) { }\n\n", UDAccess(mf),
+                (mf & 0x10) ? "static " : "",
+                (mf & 0x400) ? "abstract " : ((mf & 0x40) && !(mf & 0x20)) ? "virtual " : "",
+                rbuf, mn ? mn : "?", pbuf);
+        (*nm)++;
+    }
+    fprintf(o, "}\n\n");
+}
+
+// Dump one class into a memory buffer; commit to file only if it didn't fault.
+static BOOL UDGuardedDump(FILE *out, void *k, size_t *nf, size_t *nm) {
+    sigjmp_buf jb;
+    char *buf = NULL; size_t len = 0;
+    FILE *o = open_memstream(&buf, &len);
+    if (!o) return NO;
+    size_t f = 0, m = 0;
+    if (sigsetjmp(jb, 1) == 0) {
+        gJmp = &jb;
+        UDDumpClass(o, k, &f, &m);
+        gJmp = NULL;
+        fclose(o);
+        if (buf) { fwrite(buf, 1, len, out); free(buf); }
+        *nf += f; *nm += m;
+        return YES;
+    }
+    gJmp = NULL;   // faulted: drop partial output
+    return NO;
+}
+
 typedef void (^UDProgress)(float p, NSString *msg);
 typedef void (^UDLog)(NSString *line);
 
@@ -91,19 +216,25 @@ static NSString *UDRunDump(UDProgress progress, UDLog logf, NSString **err) {
 
     void *domain = il2cpp_domain_get();
     if (!domain) { *err = @"il2cpp domain ยังไม่พร้อม"; return nil; }
-    il2cpp_thread_attach(domain);
+    void *thread = il2cpp_thread_attach(domain);
 
     size_t asmCount = 0;
     void **assemblies = il2cpp_domain_get_assemblies(domain, &asmCount);
-    if (!assemblies || !asmCount) { *err = @"ไม่พบ assembly"; return nil; }
+    if (!assemblies || !asmCount) {
+        if (thread && il2cpp_thread_detach) il2cpp_thread_detach(thread);
+        *err = @"ไม่พบ assembly"; return nil;
+    }
 
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     NSString *bid = NSBundle.mainBundle.bundleIdentifier ?: @"unity";
     NSString *path = [docs stringByAppendingPathComponent:[bid stringByAppendingString:@"_dump.cs"]];
     FILE *fp = fopen(path.fileSystemRepresentation, "w");
-    if (!fp) { *err = @"สร้างไฟล์ไม่ได้"; return nil; }
+    if (!fp) {
+        if (thread && il2cpp_thread_detach) il2cpp_thread_detach(thread);
+        *err = @"สร้างไฟล์ไม่ได้"; return nil;
+    }
 
-    size_t totalClasses = 0, totalMethods = 0, totalFields = 0;
+    size_t totalClasses = 0, totalMethods = 0, totalFields = 0, skipped = 0;
     for (size_t i = 0; i < asmCount; i++)
         totalClasses += il2cpp_image_get_class_count(il2cpp_assembly_get_image(assemblies[i]));
     if (!totalClasses) totalClasses = 1;
@@ -111,86 +242,40 @@ static NSString *UDRunDump(UDProgress progress, UDLog logf, NSString **err) {
     fprintf(fp, "// Unity IL2CPP dump\n// App: %s\n// Base: 0x%lx\n// Assemblies: %zu\n\n",
             bid.UTF8String, (unsigned long)gBase, asmCount);
 
+    UDInstallGuard();
     size_t done = 0;
     for (size_t a = 0; a < asmCount; a++) {
         void *image = il2cpp_assembly_get_image(assemblies[a]);
         const char *imgName = il2cpp_image_get_name(image);
         size_t cc = il2cpp_image_get_class_count(image);
-        fprintf(fp, "// ===== Image %zu: %s (%zu classes) =====\n\n", a, imgName ?: "?", cc);
-        logf([NSString stringWithFormat:@"▸ %s  (%zu)", imgName ?: "?", cc]);
+        fprintf(fp, "// ===== Image %zu: %s (%zu classes) =====\n\n", a, imgName ? imgName : "?", cc);
+        logf([NSString stringWithFormat:@"▸ %s  (%zu)", imgName ? imgName : "?", cc]);
 
         for (size_t c = 0; c < cc; c++) {
             @autoreleasepool {
                 void *k = il2cpp_image_get_class(image, c);
-                if (!k) continue;
-                const char *ns = il2cpp_class_get_namespace(k);
-                const char *name = il2cpp_class_get_name(k);
-                uint32_t cf = il2cpp_class_get_flags(k);
-                bool isEnum = il2cpp_class_is_enum(k);
-                bool isValue = il2cpp_class_is_valuetype(k);
-                bool isIface = (cf & 0x20) != 0;
-
-                fprintf(fp, "// Namespace: %s\n", (ns && *ns) ? ns : "");
-                const char *vis = ((cf & 7) == 1 || (cf & 7) == 2) ? "public " : "internal ";
-                const char *kind = isEnum ? "enum " : isIface ? "interface " : isValue ? "struct " : "class ";
-                const char *mod = (!isEnum && !isValue && !isIface)
-                    ? ((cf & 0x80) && (cf & 0x100) ? "static " : (cf & 0x80) ? "abstract " : (cf & 0x100) ? "sealed " : "")
-                    : "";
-                fprintf(fp, "%s%s%s%s", vis, mod, kind, name ?: "?");
-                void *parent = il2cpp_class_get_parent(k);
-                if (parent && !isEnum && !isValue) {
-                    const char *pn = il2cpp_class_get_name(parent);
-                    if (pn && strcmp(pn, "Object") != 0) fprintf(fp, " : %s", pn);
-                }
-                fprintf(fp, "\n{\n");
-
-                void *it = NULL, *f;
-                bool hdr = false;
-                while ((f = il2cpp_class_get_fields(k, &it))) {
-                    if (!hdr) { fprintf(fp, "\t// Fields\n"); hdr = true; }
-                    int ff = il2cpp_field_get_flags(f);
-                    fprintf(fp, "\t%s%s%s %s; // 0x%zx\n", UDAccess(ff),
-                            (ff & 0x10) ? "static " : "",
-                            UDTypeName(il2cpp_field_get_type(f)).UTF8String,
-                            il2cpp_field_get_name(f) ?: "?",
-                            il2cpp_field_get_offset(f));
-                    totalFields++;
-                }
-
-                it = NULL; void *m; hdr = false;
-                while ((m = il2cpp_class_get_methods(k, &it))) {
-                    if (!hdr) { fprintf(fp, "\n\t// Methods\n"); hdr = true; }
-                    uint32_t iflags = 0;
-                    uint32_t mf = il2cpp_method_get_flags(m, &iflags);
-                    void *ptr = *(void **)m;   // MethodInfo->methodPointer
-                    if (ptr) fprintf(fp, "\t// RVA: 0x%lx\n", (unsigned long)((uintptr_t)ptr - gBase));
-                    else     fprintf(fp, "\t// RVA: -1\n");
-
-                    NSMutableString *params = [NSMutableString string];
-                    uint32_t pc = il2cpp_method_get_param_count(m);
-                    for (uint32_t p = 0; p < pc; p++) {
-                        if (p) [params appendString:@", "];
-                        [params appendFormat:@"%@ %s", UDTypeName(il2cpp_method_get_param(m, p)),
-                         il2cpp_method_get_param_name(m, p) ?: "arg"];
+                if (k) {
+                    if (!UDGuardedDump(fp, k, &totalFields, &totalMethods)) {
+                        const char *nm = il2cpp_class_get_name(k);
+                        fprintf(fp, "// [skipped: crashed] %s\n\n", nm ? nm : "?");
+                        skipped++;
                     }
-                    fprintf(fp, "\t%s%s%s%s%s %s(%s) { }\n\n", UDAccess(mf),
-                            (mf & 0x10) ? "static " : "",
-                            (mf & 0x400) ? "abstract " : ((mf & 0x40) && !(mf & 0x20)) ? "virtual " : "",
-                            "", UDTypeName(il2cpp_method_get_return_type(m)).UTF8String,
-                            il2cpp_method_get_name(m) ?: "?", params.UTF8String);
-                    totalMethods++;
                 }
-                fprintf(fp, "}\n\n");
             }
             done++;
+            if ((done & 31) == 0) fflush(fp);
             if ((done & 63) == 0 || done == totalClasses)
                 progress((float)done / (float)totalClasses,
                          [NSString stringWithFormat:@"Dumping %zu / %zu classes", done, totalClasses]);
         }
     }
+    UDRemoveGuard();
     fclose(fp);
+    if (thread && il2cpp_thread_detach) il2cpp_thread_detach(thread);
+
     progress(1.0f, @"เสร็จสิ้น ✓");
     logf([NSString stringWithFormat:@"✓ %zu classes · %zu fields · %zu methods", done, totalFields, totalMethods]);
+    if (skipped) logf([NSString stringWithFormat:@"⚠︎ ข้าม %zu class ที่พัง", skipped]);
     logf([NSString stringWithFormat:@"💾 %@", path.lastPathComponent]);
     return path;
 }
@@ -368,7 +453,7 @@ static UIColor *UDHex(uint32_t h) {
     self.bar.progress = 0;
     [UIImpactFeedbackGenerator.new impactOccurred];
     __weak typeof(self) w = self;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSThread *th = [[NSThread alloc] initWithBlock:^{
         NSString *err = nil;
         NSString *path = UDRunDump(^(float p, NSString *m) {
             dispatch_async(dispatch_get_main_queue(), ^{ w.bar.progress = p; w.status.text = m; });
@@ -387,7 +472,10 @@ static UIColor *UDHex(uint32_t h) {
                 [[UINotificationFeedbackGenerator new] notificationOccurred:UINotificationFeedbackTypeError];
             }
         });
-    });
+    }];
+    th.stackSize = 16 * 1024 * 1024;   // IL2CPP class setup can recurse deeply
+    th.name = @"UnityDumper";
+    [th start];
 }
 
 - (void)doShare {
