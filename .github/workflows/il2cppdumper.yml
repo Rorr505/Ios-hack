@@ -1,84 +1,46 @@
-name: Il2CppDumper
+name: Build UnityDumper.dylib
 
 on:
+  push:
+    branches: [main, master]
+  pull_request:
   workflow_dispatch:
-    inputs:
-      release_tag:
-        description: "ชื่อ tag ของ Release ที่แนบ default.zip ไว้"
-        required: false
-        default: "V1"
 
 jobs:
-  dump:
-    runs-on: ubuntu-latest
+  build:
+    runs-on: macos-latest
     steps:
-      - name: Prepare input files
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - uses: actions/checkout@v4
+
+      - name: Build dylib (arm64, iOS)
         run: |
-          mkdir -p input
-          gh release download "${{ inputs.release_tag }}" \
-            --repo "${{ github.repository }}" \
-            --pattern "default.zip" --dir .
-          unzip -o default.zip -d input -x "__MACOSX/*"
-          ls -lhR input
+          mkdir -p build
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -dynamiclib \
+            -fobjc-arc -O2 \
+            -miphoneos-version-min=13.0 \
+            -isysroot "$SDK" \
+            -framework UIKit -framework Foundation -framework QuartzCore \
+            -install_name @executable_path/Frameworks/UnityDumper.dylib \
+            -o build/UnityDumper.dylib \
+            src/UnityDumper.m
 
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: 6.0.x
-
-      - name: Download Il2CppDumper
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Ad-hoc sign
         run: |
-          mkdir -p tool
-          gh release download --repo Perfare/Il2CppDumper \
-            --pattern "Il2CppDumper-net6-v*.zip" --dir tool
-          cd tool && unzip -o Il2CppDumper-net6-v*.zip && ls -R .
+          codesign -f -s - build/UnityDumper.dylib
+          file build/UnityDumper.dylib
+          otool -L build/UnityDumper.dylib
 
-      - name: Run Il2CppDumper
-        run: |
-          CFG=$(find tool -name config.json | head -n1)
-          sed -i 's/"RequireAnyKey": *true/"RequireAnyKey": false/' "$CFG"
-          DLL=$(find tool -name Il2CppDumper.dll | head -n1)
-          BIN=$(find input -name UnityFramework -type f | head -n1)
-          META=$(find input -name global-metadata.dat -type f | head -n1)
-          echo "DLL=$DLL"
-          echo "BIN=$BIN"
-          echo "META=$META"
-          if [ -z "$BIN" ] || [ -z "$META" ]; then
-            echo "ไม่พบ UnityFramework หรือ global-metadata.dat ใน input/"
-            exit 1
-          fi
-          mkdir -p output
-          dotnet "$DLL" "$BIN" "$META" output/ || true
-          ls -lh output
-
-      - name: Extract strings from metadata
-        run: |
-          mkdir -p output
-          export META=$(find input -name global-metadata.dat -type f | head -n1)
-          python3 - <<'PY'
-          import os, re
-          d = open(os.environ["META"], "rb").read()
-          seen, out = set(), []
-          for m in re.finditer(rb"(?<=\x00)[\x20-\x7e]{3,}(?=\x00)", d):
-              t = m.group().decode()
-              if t not in seen:
-                  seen.add(t)
-                  out.append(t)
-          open("output/strings.txt", "w", encoding="utf-8").write("\n".join(out))
-          # เฉพาะชื่อที่ดูเหมือน class/method/field
-          names = [t for t in out if re.fullmatch(r"[A-Za-z_<][A-Za-z0-9_.<>`]{2,}", t)]
-          open("output/names.txt", "w", encoding="utf-8").write("\n".join(names))
-          print(len(out), "strings,", len(names), "names")
-          PY
-          ls -lh output
-
-      - name: Upload output
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: il2cpp-dump
-          path: output/
-          if-no-files-found: error
+          name: UnityDumper-dylib
+          path: build/UnityDumper.dylib
+
+      - name: Release (on tag)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/UnityDumper.dylib
