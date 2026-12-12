@@ -20,7 +20,7 @@ jobs:
           gh release download "${{ inputs.release_tag }}" \
             --repo "${{ github.repository }}" \
             --pattern "Lib.zip" --dir .
-          unzip -o Lib.zip -d input -x "__MACOSX/*"
+          unzip -o default.zip -d input -x "__MACOSX/*"
           ls -lh input
 
       - name: Setup .NET
