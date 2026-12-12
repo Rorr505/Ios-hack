@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "ชื่อ tag ของ Release ที่แนบ Lib.zip ไว้"
+        description: "ชื่อ tag ของ Release ที่แนบ default.zip ไว้"
         required: false
         default: "V1"
 
@@ -19,9 +19,9 @@ jobs:
           mkdir -p input
           gh release download "${{ inputs.release_tag }}" \
             --repo "${{ github.repository }}" \
-            --pattern "Lib.zip" --dir .
+            --pattern "default.zip" --dir .
           unzip -o default.zip -d input -x "__MACOSX/*"
-          ls -lh input
+          ls -lhR input
 
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
@@ -42,16 +42,26 @@ jobs:
           CFG=$(find tool -name config.json | head -n1)
           sed -i 's/"RequireAnyKey": *true/"RequireAnyKey": false/' "$CFG"
           DLL=$(find tool -name Il2CppDumper.dll | head -n1)
+          BIN=$(find input -name UnityFramework -type f | head -n1)
+          META=$(find input -name global-metadata.dat -type f | head -n1)
+          echo "DLL=$DLL"
+          echo "BIN=$BIN"
+          echo "META=$META"
+          if [ -z "$BIN" ] || [ -z "$META" ]; then
+            echo "ไม่พบ UnityFramework หรือ global-metadata.dat ใน input/"
+            exit 1
+          fi
           mkdir -p output
-          dotnet "$DLL" input/UnityFramework input/global-metadata.dat output/ || true
+          dotnet "$DLL" "$BIN" "$META" output/ || true
           ls -lh output
 
       - name: Extract strings from metadata
         run: |
           mkdir -p output
+          export META=$(find input -name global-metadata.dat -type f | head -n1)
           python3 - <<'PY'
-          import re
-          d = open("input/global-metadata.dat", "rb").read()
+          import os, re
+          d = open(os.environ["META"], "rb").read()
           seen, out = set(), []
           for m in re.finditer(rb"(?<=\x00)[\x20-\x7e]{3,}(?=\x00)", d):
               t = m.group().decode()
