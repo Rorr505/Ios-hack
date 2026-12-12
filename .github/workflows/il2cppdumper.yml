@@ -2,7 +2,6 @@ name: Build UnityDumper.dylib
 
 on:
   push:
-    branches: [main, master]
   pull_request:
   workflow_dispatch:
 
@@ -11,6 +10,19 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Locate source
+        id: src
+        run: |
+          echo "Repo layout:"
+          find . -path ./.git -prune -o -type f -print | head -50
+          SRC=$(find . -path ./.git -prune -o -name 'UnityDumper.m' -print | head -n 1)
+          if [ -z "$SRC" ]; then
+            echo "::error::UnityDumper.m not found in repo. Upload src/UnityDumper.m"
+            exit 1
+          fi
+          echo "Using: $SRC"
+          echo "path=$SRC" >> "$GITHUB_OUTPUT"
 
       - name: Build dylib (arm64, iOS)
         run: |
@@ -25,7 +37,7 @@ jobs:
             -framework UIKit -framework Foundation -framework QuartzCore \
             -install_name @executable_path/Frameworks/UnityDumper.dylib \
             -o build/UnityDumper.dylib \
-            src/UnityDumper.m
+            "${{ steps.src.outputs.path }}"
 
       - name: Ad-hoc sign
         run: |
