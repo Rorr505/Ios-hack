@@ -1,58 +1,86 @@
-name: Build UnityDumper.dylib
-
+name: pinzone-gdre
 on:
-  push:
-  pull_request:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag"
+        default: "V1"
+      key:
+        description: "AES key HEX 64 ตัว (เว้นว่างถ้าไม่เข้ารหัส)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
 
 jobs:
-  build:
-    runs-on: macos-latest
+  run:
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Locate source
-        id: src
+      - name: Download from Release
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          echo "Repo layout:"
-          find . -path ./.git -prune -o -type f -print | head -50
-          SRC=$(find . -path ./.git -prune -o -name 'UnityDumper.m' -print | head -n 1)
-          if [ -z "$SRC" ]; then
-            echo "::error::UnityDumper.m not found in repo. Upload src/UnityDumper.m"
-            exit 1
+          gh release download "${{ inputs.tag }}" \
+            --repo "${{ github.repository }}" \
+            --pattern "PinZone*"
+          ls -la
+
+      - name: Godot version from pck header
+        run: |
+          mkdir -p out
+          python3 - <<'EOF' | tee out/version.txt
+          import struct
+          d = open("PinZone.pck","rb").read(32)
+          print("magic:", d[:4])
+          fmt, maj, mnr, pat = struct.unpack("<4I", d[4:20])
+          print(f"pck format={fmt} godot={maj}.{mnr}.{pat}")
+          EOF
+
+      - name: Info + strings from binary (ถ้ามีไฟล์ PinZone)
+        run: |
+          if [ -f PinZone ]; then
+            file PinZone | tee out/file_info.txt
+            strings -n 8 PinZone > out/strings.txt || true
+            grep -iE "Godot Engine v[0-9]" out/strings.txt | head -5 | tee -a out/version.txt || true
+          else
+            echo "no PinZone binary in release" | tee out/file_info.txt
           fi
-          echo "Using: $SRC"
-          echo "path=$SRC" >> "$GITHUB_OUTPUT"
 
-      - name: Build dylib (arm64, iOS)
+      - name: Get gdsdecomp (linux)
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p build
-          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          xcrun --sdk iphoneos clang \
-            -arch arm64 \
-            -dynamiclib \
-            -fobjc-arc -O2 \
-            -miphoneos-version-min=13.0 \
-            -isysroot "$SDK" \
-            -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics \
-            -install_name @executable_path/Frameworks/UnityDumper.dylib \
-            -o build/UnityDumper.dylib \
-            "${{ steps.src.outputs.path }}"
+          gh release download --repo GDRETools/gdsdecomp \
+            --pattern "*linux*" --dir gdre
+          cd gdre
+          for f in *.zip; do unzip -o "$f"; done
+          ls -laR . | tee ../out/gdre_files.txt
 
-      - name: Ad-hoc sign
+      - name: Decompile pck
         run: |
-          codesign -f -s - build/UnityDumper.dylib
-          file build/UnityDumper.dylib
-          otool -L build/UnityDumper.dylib
+          BIN=$(find gdre -type f -name 'gdre_tools*' ! -name '*.pck' ! -name '*.zip' | head -1)
+          echo "using: $BIN" | tee out/log.txt
+          chmod +x "$BIN"
+          KEY="${{ inputs.key }}"
+          if [ -n "$KEY" ]; then
+            "$BIN" --headless --recover=PinZone.pck --key="$KEY" --output=out/recovered 2>&1 | tee -a out/log.txt
+          else
+            "$BIN" --headless --recover=PinZone.pck --output=out/recovered 2>&1 | tee -a out/log.txt
+          fi
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: UnityDumper-dylib
-          path: build/UnityDumper.dylib
+      - name: Summary
+        if: always()
+        run: |
+          find out/recovered -type f 2>/dev/null | head -300 > out/file_list.txt || true
+          wc -l out/file_list.txt || true
 
-      - name: Release (on tag)
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+      - name: Zip result
+        if: always()
+        run: zip -r result.zip out
+
+      - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          files: build/UnityDumper.dylib
+          name: pinzone-result
+          path: result.zip
