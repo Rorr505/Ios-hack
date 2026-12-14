@@ -1,86 +1,111 @@
-name: pinzone-gdre
+name: pinzone-gadget
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag"
-        default: "V1"
-      key:
-        description: "AES key HEX 64 ตัว (เว้นว่างถ้าไม่เข้ารหัส)"
-        required: false
-        default: ""
-
-permissions:
-  contents: read
+        description: "Release tag ที่มีไฟล์ .ipa"
+        default: "v1"
 
 jobs:
-  run:
-    runs-on: ubuntu-latest
+  build:
+    runs-on: macos-latest
     steps:
-      - name: Download from Release
+      - uses: actions/checkout@v4
+
+      - name: Download ipa
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download "${{ inputs.tag }}" \
-            --repo "${{ github.repository }}" \
-            --pattern "PinZone*"
-          ls -la
+          gh release download "${{ inputs.tag }}" --repo "${{ github.repository }}" --pattern "*.ipa"
+          mkdir work && cd work
+          unzip -q ../*.ipa
+          ls Payload
 
-      - name: Godot version from pck header
+      - name: Find app binary name
+        id: app
         run: |
-          mkdir -p out
-          python3 - <<'EOF' | tee out/version.txt
-          import struct
-          d = open("PinZone.pck","rb").read(32)
-          print("magic:", d[:4])
-          fmt, maj, mnr, pat = struct.unpack("<4I", d[4:20])
-          print(f"pck format={fmt} godot={maj}.{mnr}.{pat}")
-          EOF
+          APPDIR=$(find work/Payload -maxdepth 1 -name "*.app")
+          BINNAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APPDIR/Info.plist")
+          echo "appdir=$APPDIR" >> "$GITHUB_OUTPUT"
+          echo "bin=$BINNAME" >> "$GITHUB_OUTPUT"
+          echo "found: $APPDIR / $BINNAME"
 
-      - name: Info + strings from binary (ถ้ามีไฟล์ PinZone)
+      - name: Download Frida Gadget (iOS universal)
         run: |
-          if [ -f PinZone ]; then
-            file PinZone | tee out/file_info.txt
-            strings -n 8 PinZone > out/strings.txt || true
-            grep -iE "Godot Engine v[0-9]" out/strings.txt | head -5 | tee -a out/version.txt || true
-          else
-            echo "no PinZone binary in release" | tee out/file_info.txt
-          fi
+          curl -L -o gadget.dylib.xz \
+            "https://github.com/frida/frida/releases/download/16.5.6/frida-gadget-16.5.6-ios-universal.dylib.xz"
+          xz -d gadget.dylib.xz
+          mv gadget.dylib FridaGadget.dylib
+          ls -la FridaGadget.dylib
 
-      - name: Get gdsdecomp (linux)
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Build insert_dylib
         run: |
-          gh release download --repo GDRETools/gdsdecomp \
-            --pattern "*linux*" --dir gdre
-          cd gdre
-          for f in *.zip; do unzip -o "$f"; done
-          ls -laR . | tee ../out/gdre_files.txt
+          git clone --depth 1 https://github.com/Tyilo/insert_dylib
+          cd insert_dylib
+          clang -O2 -o insert_dylib insert_dylib.m -framework Foundation
+          sudo cp insert_dylib /usr/local/bin/
 
-      - name: Decompile pck
+      - name: Inject gadget into binary
         run: |
-          BIN=$(find gdre -type f -name 'gdre_tools*' ! -name '*.pck' ! -name '*.zip' | head -1)
-          echo "using: $BIN" | tee out/log.txt
-          chmod +x "$BIN"
-          KEY="${{ inputs.key }}"
-          if [ -n "$KEY" ]; then
-            "$BIN" --headless --recover=PinZone.pck --key="$KEY" --output=out/recovered 2>&1 | tee -a out/log.txt
-          else
-            "$BIN" --headless --recover=PinZone.pck --output=out/recovered 2>&1 | tee -a out/log.txt
-          fi
+          APPDIR="${{ steps.app.outputs.appdir }}"
+          BIN="${{ steps.app.outputs.bin }}"
+          cp FridaGadget.dylib "$APPDIR/FridaGadget.dylib"
+          insert_dylib --strip-codesig --inplace \
+            --weak \
+            @executable_path/FridaGadget.dylib \
+            "$APPDIR/$BIN"
 
-      - name: Summary
-        if: always()
+      - name: Write autoload script (phase 1: diagnostic)
         run: |
-          find out/recovered -type f 2>/dev/null | head -300 > out/file_list.txt || true
-          wc -l out/file_list.txt || true
+          APPDIR="${{ steps.app.outputs.appdir }}"
+          BIN="${{ steps.app.outputs.bin }}"
+          cat > "$APPDIR/FridaGadget.script.js" <<'JSEOF'
+          function showAlert(title, msg) {
+            try {
+              ObjC.schedule(ObjC.mainQueue, function () {
+                const UIAlertController = ObjC.classes.UIAlertController;
+                const UIAlertAction = ObjC.classes.UIAlertAction;
+                const alert = UIAlertController.alertControllerWithTitle_message_preferredStyle_(title, msg, 1);
+                const ok = UIAlertAction.actionWithTitle_style_handler_("OK", 0, NULL);
+                alert.addAction_(ok);
+                const app = ObjC.classes.UIApplication.sharedApplication();
+                const win = app.keyWindow();
+                const root = win.rootViewController();
+                root.presentViewController_animated_completion_(alert, true, NULL);
+              });
+            } catch (e) {}
+          }
 
-      - name: Zip result
-        if: always()
-        run: zip -r result.zip out
+          setTimeout(function () {
+            try {
+              const bin = "${{ steps.app.outputs.bin }}";
+              const mod = Process.findModuleByName(bin);
+              if (!mod) { showAlert("gdre", "module not found: " + bin); return; }
+
+              const syms = Module.enumerateSymbolsSync(mod.name);
+              const hits = syms.filter(function (s) {
+                return /FileAccessEncrypted|open_and_parse|encryption_key/i.test(s.name);
+              });
+
+              let msg = "base=" + mod.base + "\nsymbols matched: " + hits.length + "\n";
+              hits.slice(0, 8).forEach(function (s) {
+                msg += s.name + "\n";
+              });
+              showAlert("gdre diag", msg);
+            } catch (e) {
+              showAlert("gdre error", e + "");
+            }
+          }, 3000);
+          JSEOF
+
+      - name: Repack ipa
+        run: |
+          cd work
+          zip -qr ../PinZone-gadget.ipa Payload
+          cd ..
+          ls -la PinZone-gadget.ipa
 
       - uses: actions/upload-artifact@v4
-        if: always()
         with:
-          name: pinzone-result
-          path: result.zip
+          name: pinzone-gadget-ipa
+          path: PinZone-gadget.ipa
