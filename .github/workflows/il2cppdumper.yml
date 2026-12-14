@@ -55,7 +55,7 @@ jobs:
             @executable_path/FridaGadget.dylib \
             "$APPDIR/$BIN"
 
-      - name: Write autoload script (phase 1: diagnostic)
+      - name: "Write autoload script (phase 1: diagnostic)"
         run: |
           APPDIR="${{ steps.app.outputs.appdir }}"
           BIN="${{ steps.app.outputs.bin }}"
