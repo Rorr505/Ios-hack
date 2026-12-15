@@ -1,111 +1,47 @@
-name: pinzone-gadget
+name: disasm-tersafe
 on:
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Release tag ที่มีไฟล์ .ipa"
-        default: "v1"
+      start:
+        description: "Start address (hex, optional, e.g. 0x318f0)"
+        required: false
+        default: ""
+      stop:
+        description: "Stop address (hex, optional, e.g. 0x31f14)"
+        required: false
+        default: ""
 
 jobs:
-  build:
+  disasm:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download ipa
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Thin arm64 slice
         run: |
-          gh release download "${{ inputs.tag }}" --repo "${{ github.repository }}" --pattern "*.ipa"
-          mkdir work && cd work
-          unzip -q ../*.ipa
-          ls Payload
+          lipo -info tersafe
+          lipo tersafe -thin arm64 -output tersafe_arm64
 
-      - name: Find app binary name
-        id: app
+      - name: Full disassembly (otool)
         run: |
-          APPDIR=$(find work/Payload -maxdepth 1 -name "*.app")
-          BINNAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APPDIR/Info.plist")
-          echo "appdir=$APPDIR" >> "$GITHUB_OUTPUT"
-          echo "bin=$BINNAME" >> "$GITHUB_OUTPUT"
-          echo "found: $APPDIR / $BINNAME"
+          mkdir out
+          otool -arch arm64 -tV tersafe_arm64 > out/text_full.s
+          otool -arch arm64 -l tersafe_arm64 > out/load_commands.txt
+          nm -arch arm64 -n tersafe_arm64 > out/symbols.txt || true
+          strings -a -t x tersafe_arm64 > out/strings.txt
+          wc -l out/*
 
-      - name: Download Frida Gadget (iOS universal)
+      - name: Range disassembly (llvm-objdump)
+        if: ${{ inputs.start != '' && inputs.stop != '' }}
         run: |
-          curl -L -o gadget.dylib.xz \
-            "https://github.com/frida/frida/releases/download/16.5.6/frida-gadget-16.5.6-ios-universal.dylib.xz"
-          xz -d gadget.dylib.xz
-          mv gadget.dylib FridaGadget.dylib
-          ls -la FridaGadget.dylib
+          xcrun llvm-objdump -d --no-show-raw-insn \
+            --start-address=${{ inputs.start }} --stop-address=${{ inputs.stop }} \
+            tersafe_arm64 > out/range.s
 
-      - name: Build insert_dylib
-        run: |
-          git clone --depth 1 https://github.com/Tyilo/insert_dylib
-          cd insert_dylib
-          clang -O2 -o insert_dylib insert_dylib.m -framework Foundation
-          sudo cp insert_dylib /usr/local/bin/
-
-      - name: Inject gadget into binary
-        run: |
-          APPDIR="${{ steps.app.outputs.appdir }}"
-          BIN="${{ steps.app.outputs.bin }}"
-          cp FridaGadget.dylib "$APPDIR/FridaGadget.dylib"
-          insert_dylib --strip-codesig --inplace \
-            --weak \
-            @executable_path/FridaGadget.dylib \
-            "$APPDIR/$BIN"
-
-      - name: "Write autoload script (phase 1: diagnostic)"
-        run: |
-          APPDIR="${{ steps.app.outputs.appdir }}"
-          BIN="${{ steps.app.outputs.bin }}"
-          cat > "$APPDIR/FridaGadget.script.js" <<'JSEOF'
-          function showAlert(title, msg) {
-            try {
-              ObjC.schedule(ObjC.mainQueue, function () {
-                const UIAlertController = ObjC.classes.UIAlertController;
-                const UIAlertAction = ObjC.classes.UIAlertAction;
-                const alert = UIAlertController.alertControllerWithTitle_message_preferredStyle_(title, msg, 1);
-                const ok = UIAlertAction.actionWithTitle_style_handler_("OK", 0, NULL);
-                alert.addAction_(ok);
-                const app = ObjC.classes.UIApplication.sharedApplication();
-                const win = app.keyWindow();
-                const root = win.rootViewController();
-                root.presentViewController_animated_completion_(alert, true, NULL);
-              });
-            } catch (e) {}
-          }
-
-          setTimeout(function () {
-            try {
-              const bin = "${{ steps.app.outputs.bin }}";
-              const mod = Process.findModuleByName(bin);
-              if (!mod) { showAlert("gdre", "module not found: " + bin); return; }
-
-              const syms = Module.enumerateSymbolsSync(mod.name);
-              const hits = syms.filter(function (s) {
-                return /FileAccessEncrypted|open_and_parse|encryption_key/i.test(s.name);
-              });
-
-              let msg = "base=" + mod.base + "\nsymbols matched: " + hits.length + "\n";
-              hits.slice(0, 8).forEach(function (s) {
-                msg += s.name + "\n";
-              });
-              showAlert("gdre diag", msg);
-            } catch (e) {
-              showAlert("gdre error", e + "");
-            }
-          }, 3000);
-          JSEOF
-
-      - name: Repack ipa
-        run: |
-          cd work
-          zip -qr ../PinZone-gadget.ipa Payload
-          cd ..
-          ls -la PinZone-gadget.ipa
+      - name: Compress
+        run: tar -czf disasm_out.tar.gz out
 
       - uses: actions/upload-artifact@v4
         with:
-          name: pinzone-gadget-ipa
-          path: PinZone-gadget.ipa
+          name: tersafe-disasm
+          path: disasm_out.tar.gz
